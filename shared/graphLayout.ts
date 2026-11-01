@@ -47,6 +47,13 @@ export type GraphLayout = {
   laneCount: number
 }
 
+/** First-parent edges belong to the child branch; merge edges to the parent branch. */
+export function graphLinkColorLane(link: GraphLink, commits: readonly GraphCommitInput[]): number {
+  return commits[link.childRow]?.parents[0] === commits[link.parentRow]?.hash
+    ? link.childLane
+    : link.parentLane
+}
+
 export function computeGraphLayout(commits: readonly GraphCommitInput[], options: { reserveLaneFor?: string | null } = {}): GraphLayout {
   const rowByHash = new Map<string, number>()
   commits.forEach((commit, row) => rowByHash.set(commit.hash, row))

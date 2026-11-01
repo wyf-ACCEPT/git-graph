@@ -499,3 +499,21 @@ test('branch labels and checked-out marker keep the actual node lane after switc
   expect(view.container.querySelector('circle[r="6"]')?.getAttribute('stroke')).toBe('var(--lane-1)')
   expect((view.container.querySelector('.ref-head-dot') as HTMLElement)?.style.borderColor).toBe('var(--lane-1)')
 })
+
+
+test('fork edges keep branch color into main; merge edges keep the merged branch color', () => {
+  const history = [
+    commit({ hash: 'merge', parents: ['main-tip', 'feature-tip'] }),
+    commit({ hash: 'main-tip', parents: ['base'] }),
+    commit({ hash: 'feature-tip', parents: ['base'] }),
+    commit({ hash: 'base', parents: [] }),
+  ]
+  const { container } = render(<CommitGraph commits={history} remotes={[]} />)
+  const edges = [...container.querySelectorAll('svg > path')]
+  expect(edges.map(edge => edge.getAttribute('stroke'))).toEqual([
+    'var(--lane-0)', // main continuation
+    'var(--lane-1)', // merged branch, from main to the feature parent
+    'var(--lane-0)', // main into base
+    'var(--lane-1)', // feature into its fork point on main
+  ])
+})

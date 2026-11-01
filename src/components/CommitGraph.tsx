@@ -8,7 +8,7 @@ import {
   type ReactNode,
 } from 'react'
 import type { GitCommit, WorkingTree } from '../../shared/git.schema'
-import { computeGraphLayout } from '../../shared/graphLayout'
+import { computeGraphLayout, graphLinkColorLane } from '../../shared/graphLayout'
 import { findHeadState } from '../../shared/gitActions'
 import { fuzzyHighlight, type FuzzyHighlight } from '../../shared/fuzzy'
 import { groupRefDecorations, type RefGroup } from '../../shared/refGroup'
@@ -263,7 +263,7 @@ export function CommitGraph({
             key={linkIndex}
             d={edgePath(link.childLane, rowY(link.childRow), link.parentLane, rowY(link.parentRow))}
             fill="none"
-            stroke={laneColor(link.parentLane)}
+            stroke={laneColor(graphLinkColorLane(link, commits))}
             strokeWidth={2}
           />
         ))}

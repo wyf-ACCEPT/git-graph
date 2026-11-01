@@ -66,3 +66,7 @@ Graph branch and HEAD labels inherit the actual lane color used by their commit
 node and checked-out marker, including in selected commit details. Checkout state
 uses weight and ring, never a fixed hue. Theme lane tokens remain canonical;
 standalone RefPill hosts without graph context retain semantic fallback colors.
+
+First-parent graph edges retain the child branch lane color through a fork
+point. Edges to additional merge parents use the corresponding parent branch
+lane color. Rejoining the main lane never prematurely recolors the branch curve.

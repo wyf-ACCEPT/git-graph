@@ -14,7 +14,7 @@ const cleanError = (message: string) => message.replace(/(https?:\/\/)[^\s/]*@/g
 const fail = (code: string, message: string): never => { throw new ActionFailure(code, message) }
 const nulList = (text: string) => text.split('\0').filter(Boolean)
 
-export function createRepositoryActions({ resolveRepository, runGit, resolveCommit, busyRepositories, networkTimeoutMs = 30_000 }: {
+export function createRepositoryActions({ resolveRepository, runGit, resolveCommit, busyRepositories, networkTimeoutMs = 600_000 }: {
   resolveRepository: (id: string) => Promise<{ absolutePath: string; name: string } | undefined>
   runGit: RunGit
   resolveCommit: (path: string, hash: string) => Promise<string | null>

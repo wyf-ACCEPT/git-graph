@@ -3,7 +3,7 @@ import type { BranchSync } from '../../shared/branchSync'
 import { fetchRemote, runRemoteCommand } from './pull'
 
 type Output = { stdout: string; stderr: string; exitCode: number }
-export function createBranchSyncService({ resolveRepository, runGit, busyRepositories, networkTimeoutMs = 30_000 }: {
+export function createBranchSyncService({ resolveRepository, runGit, busyRepositories, networkTimeoutMs = 600_000 }: {
   resolveRepository: (id: string) => Promise<{ absolutePath: string } | undefined>
   runGit: (path: string, args: string[]) => Promise<Output>
   busyRepositories: Set<string>; networkTimeoutMs?: number

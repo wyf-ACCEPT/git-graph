@@ -2,6 +2,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { z } from 'zod/v4'
 import { parseAllowedOrigins } from './services/cors'
+import { createWorkspacesRepositorySet } from './services/herdr-workspaces'
 import {
   createListedRepositorySet,
   createServedRootRepositorySet,
@@ -71,6 +72,18 @@ const EnvironmentSchema = z.object({
     .string()
     .default('')
     .describe('Comma-separated exact origins of embedding hosts granted cross-origin reads and checkout.'),
+  GIT_GRAPH_WORKSPACES: z
+    .string()
+    .default('')
+    .describe('Comma- or semicolon-separated Name=/abs/path workspace roots served by a multi-workspace daemon.'),
+  GIT_GRAPH_HERDR_STATE_DIR: z
+    .string()
+    .default('')
+    .describe('Optional Herdr state directory (e.g. ~/.local/state/herdr-core/default) for live space discovery.'),
+  GIT_GRAPH_BACKGROUND_FETCH: z
+    .enum(['true', 'false', '1', '0', ''])
+    .default('')
+    .describe('When true/1, periodically runs non-destructive remote fetch on active repositories in the background.'),
 })
 
 export type Config = z.infer<typeof EnvironmentSchema>
@@ -87,6 +100,9 @@ export const config: Config = EnvironmentSchema.parse({
   GIT_GRAPH_REPOSITORIES_FILE: process.env.GIT_GRAPH_REPOSITORIES_FILE || undefined,
   GIT_GRAPH_ALLOWED_HOSTS: process.env.GIT_GRAPH_ALLOWED_HOSTS || undefined,
   GIT_GRAPH_ALLOWED_ORIGINS: process.env.GIT_GRAPH_ALLOWED_ORIGINS || undefined,
+  GIT_GRAPH_WORKSPACES: process.env.GIT_GRAPH_WORKSPACES || undefined,
+  GIT_GRAPH_HERDR_STATE_DIR: process.env.GIT_GRAPH_HERDR_STATE_DIR || undefined,
+  GIT_GRAPH_BACKGROUND_FETCH: process.env.GIT_GRAPH_BACKGROUND_FETCH || undefined,
 })
 
 // Parsed once here rather than re-split per request.
@@ -102,8 +118,16 @@ export const allowedOrigins = parseAllowedOrigins(config.GIT_GRAPH_ALLOWED_ORIGI
 // startup, so a missing root or an unreadable/malformed repositories file fails
 // the boot, not a request.
 export const servedRepositories: RepositorySet =
-  config.GIT_GRAPH_REPOSITORIES_FILE !== ''
-    ? createListedRepositorySet(config.GIT_GRAPH_REPOSITORIES_FILE)
-    : createServedRootRepositorySet(config.GIT_GRAPH_ROOT)
+  config.GIT_GRAPH_WORKSPACES !== ''
+    ? createWorkspacesRepositorySet({
+        workspacesSpec: config.GIT_GRAPH_WORKSPACES,
+        herdrStateDir: config.GIT_GRAPH_HERDR_STATE_DIR,
+      })
+    : config.GIT_GRAPH_REPOSITORIES_FILE !== ''
+      ? createListedRepositorySet(config.GIT_GRAPH_REPOSITORIES_FILE)
+      : createServedRootRepositorySet(config.GIT_GRAPH_ROOT)
+
+export const backgroundFetchEnabled =
+  config.GIT_GRAPH_BACKGROUND_FETCH === 'true' || config.GIT_GRAPH_BACKGROUND_FETCH === '1'
 
 export const isDev = config.NODE_ENV !== 'production'

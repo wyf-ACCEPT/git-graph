@@ -8,18 +8,20 @@ function readEnabled(key: string): boolean {
   try { return window.localStorage.getItem(storageKey(key)) !== 'off' } catch { return true }
 }
 
-/** Fetch all remotes of the current graph; no immediate fetch on page load or selection. */
-export function useAutoPull({ repository, repositoryKey, paused, onRefresh, request = fetchAllRemotes }: {
+/** Fetch all remotes of the current graph; catches up immediately on tab wakeup if overdue. */
+export function useAutoPull({ repository, repositoryKey, paused, onRefresh, request = fetchAllRemotes, now = Date.now }: {
   repository: string | null
   repositoryKey: string | null
   paused: boolean
   onRefresh: () => void
   request?: typeof fetchAllRemotes
+  now?: () => number
 }) {
   const [preferences, setPreferences] = useState<Record<string, boolean>>({})
   const [runningKeys, setRunningKeys] = useState<Set<string>>(() => new Set())
   const [outcome, setOutcome] = useState<{ key: string; result: PullResult } | null>(null)
   const inFlight = useRef(new Set<string>())
+  const lastRunAt = useRef(new Map<string, number>())
   const current = useRef({ repositoryKey, paused, onRefresh })
   current.current = { repositoryKey, paused, onRefresh }
   const mounted = useRef(true)
@@ -47,6 +49,7 @@ export function useAutoPull({ repository, repositoryKey, paused, onRefresh, requ
     if (repository === null || repositoryKey === null || current.current.paused || inFlight.current.has(repositoryKey) || (!manual && !enabled)) return
     const key = repositoryKey
     const repo = repository
+    lastRunAt.current.set(key, now())
     inFlight.current.add(key)
     setRunningKeys((keys) => new Set(keys).add(key))
     let result: PullResult
@@ -71,11 +74,30 @@ export function useAutoPull({ repository, repositoryKey, paused, onRefresh, requ
   useEffect(() => {
     if (!enabled || repositoryKey === null) return
     const key = repositoryKey
+    if (!lastRunAt.current.has(key)) lastRunAt.current.set(key, now())
+    const checkOverdue = () => {
+      if (current.current.repositoryKey !== key) return
+      const previous = lastRunAt.current.get(key) ?? 0
+      if (now() - previous >= AUTO_PULL_INTERVAL_MS) {
+        void runRef.current()
+      }
+    }
+    const onVisibility = () => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        checkOverdue()
+      }
+    }
     const timer = setInterval(() => {
       if (current.current.repositoryKey === key) void runRef.current()
     }, AUTO_PULL_INTERVAL_MS)
-    return () => clearInterval(timer)
-  }, [repositoryKey, enabled])
+    window.addEventListener('focus', checkOverdue)
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      clearInterval(timer)
+      window.removeEventListener('focus', checkOverdue)
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [repositoryKey, enabled, now])
 
   return { enabled, setEnabled, isRunning: repositoryKey !== null && runningKeys.has(repositoryKey),
     result: outcome?.key === repositoryKey ? outcome.result : null, pullNow: () => run(true) }

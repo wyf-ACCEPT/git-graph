@@ -1,5 +1,5 @@
 import { WorkingTreeDetailPanel } from './components/WorkingTreeDetailPanel'
-import { initialRepository } from './lib/workspace'
+import { initialMultiWorkspaceSelection, initialRepository } from './lib/workspace'
 import type { OperationState, ActionResult } from '../shared/repositoryActions'
 import type { GitMenuEntry } from '../shared/gitActions'
 import { RepositoryActionDialog, type ActionSeed } from './components/RepositoryActionDialog'
@@ -65,6 +65,7 @@ export function App() {
   const { themeMode, setThemeMode, resolvedTheme } = useTheme()
   const { detailLayout, setDetailLayout } = useDetailLayout()
   const [repositoryList, setRepositoryList] = useState<RepositoryList | null>(null)
+  const [selectedWorkspace, setSelectedWorkspace] = useState<string>('')
   // The selected repository's relativePath — '' is a valid value (the served
   // root itself is a repository), so "nothing selected" is null.
   const [selectedRepository, setSelectedRepository] = useState<string | null>(null)
@@ -152,6 +153,18 @@ export function App() {
     loadRepositories()
       .then((list) => {
         setRepositoryList(list)
+        if (list.workspaces && list.workspaces.length > 0) {
+          const resolved = initialMultiWorkspaceSelection(list, location.search)
+          setSelectedWorkspace(resolved.workspace)
+          setSelectedRepository(resolved.repository)
+          const url = new URL(location.href)
+          url.searchParams.delete('root')
+          if (resolved.workspace) url.searchParams.set('workspace', resolved.workspace)
+          else url.searchParams.delete('workspace')
+          if (resolved.repository !== null) url.searchParams.set('repo', resolved.repository)
+          history.replaceState(null, '', `${url.pathname}${url.search}`)
+          return
+        }
         if (list.rootPath !== null) {
           const url = new URL(location.href)
           url.searchParams.set('root', list.rootPath)
@@ -162,6 +175,18 @@ export function App() {
       })
       .catch((error: Error) => setLoadError(error.message))
   }, [])
+
+  // Refresh repository and Herdr workspace discovery when the window regains focus.
+  useEffect(() => {
+    if (!repositoryList?.workspaces?.length) return
+    const onFocus = () => {
+      fetchRepositories()
+        .then((list) => setRepositoryList(list))
+        .catch(() => {})
+    }
+    window.addEventListener('focus', onFocus)
+    return () => window.removeEventListener('focus', onFocus)
+  }, [repositoryList?.workspaces?.length])
 
   useEffect(() => {
     if (selectedRepository === null) return
@@ -195,12 +220,17 @@ export function App() {
       .catch(() => {})
     // Deep-linkable selection with natural back-button-free history.
     const parameters = new URLSearchParams(location.search)
+    if (repositoryList?.workspaces?.length) {
+      parameters.delete('root')
+      if (selectedWorkspace) parameters.set('workspace', selectedWorkspace)
+      else parameters.delete('workspace')
+    }
     parameters.set('repo', selectedRepository)
     history.replaceState(null, '', `?${parameters}`)
     return () => {
       cancelled = true
     }
-  }, [selectedRepository, repositoryVersion])
+  }, [selectedRepository, selectedWorkspace, repositoryList?.workspaces?.length, repositoryVersion])
 
   // Switching repositories invalidates any open commit — its hash belongs to
   // the previous history — and the branch listing and working tree, which are
@@ -350,15 +380,56 @@ export function App() {
     [selectedRepository, defaultBranch],
   )
 
-  const repositories = repositoryList?.repositories ?? []
+  const workspaces = repositoryList?.workspaces ?? []
+  const allRepositories = repositoryList?.repositories ?? []
+  const repositories = useMemo(
+    () =>
+      selectedWorkspace
+        ? allRepositories.filter((r) => r.workspace === selectedWorkspace)
+        : allRepositories,
+    [allRepositories, selectedWorkspace],
+  )
+  const workspaceCounts = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const repo of allRepositories) {
+      if (repo.workspace) counts.set(repo.workspace, (counts.get(repo.workspace) ?? 0) + 1)
+    }
+    return counts
+  }, [allRepositories])
+
+  const handleSelectWorkspace = useCallback(
+    (nextWorkspace: string) => {
+      setSelectedWorkspace(nextWorkspace)
+      const pool = nextWorkspace
+        ? allRepositories.filter((r) => r.workspace === nextWorkspace)
+        : allRepositories
+      const stillInPool = pool.some((r) => r.relativePath === selectedRepository)
+      const nextRepo = stillInPool ? selectedRepository : (pool[0]?.relativePath ?? null)
+      setSelectedRepository(nextRepo)
+      const parameters = new URLSearchParams(location.search)
+      parameters.delete('root')
+      if (nextWorkspace) parameters.set('workspace', nextWorkspace)
+      else parameters.delete('workspace')
+      if (nextRepo !== null) parameters.set('repo', nextRepo)
+      else parameters.delete('repo')
+      history.replaceState(null, '', `?${parameters}`)
+    },
+    [allRepositories, selectedRepository],
+  )
+
   const commits = commitLog?.commits ?? []
   const hasCommits = commits.length > 0
   const remotes = commitLog?.remotes ?? []
   const headState = useMemo(() => findHeadState(commits, remotes), [commits, remotes])
   const repositoryName =
-    repositories.find((repository) => repository.relativePath === selectedRepository)?.name ??
+    allRepositories.find((repository) => repository.relativePath === selectedRepository)?.name ??
     commitLog?.repository ??
     ''
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return
+    document.title = repositoryName ? `${repositoryName} · git-graph` : 'git-graph'
+  }, [repositoryName])
 
   const closeContextMenu = useCallback(() => setContextMenu(null), [])
   const buildMenuCommitHref = useCallback(
@@ -613,6 +684,27 @@ export function App() {
             </div>
           )}
           <div className="ml-auto flex flex-wrap items-center gap-2.5">
+            {workspaces.length > 0 && (
+              <label className="flex items-center gap-1.5 text-dim">
+                workspace
+                <select
+                  aria-label="Workspace"
+                  className="rounded-md border border-line bg-canvas px-2 py-1 text-fg focus:border-accent focus:outline-none"
+                  value={selectedWorkspace}
+                  onChange={(event) => handleSelectWorkspace(event.target.value)}
+                >
+                  <option value="">All spaces ({allRepositories.length})</option>
+                  {workspaces.map((ws) => {
+                    const count = workspaceCounts.get(ws.name) ?? 0
+                    return (
+                      <option key={ws.name} value={ws.name} title={ws.path}>
+                        {ws.name} ({count})
+                      </option>
+                    )
+                  })}
+                </select>
+              </label>
+            )}
             <label className="flex items-center gap-1.5 text-dim">
               repository
               <select
@@ -630,7 +722,11 @@ export function App() {
                 {repositories.length === 0 && <option value="">no repositories found</option>}
                 {repositories.map((repository) => (
                   <option key={repository.relativePath} value={repository.relativePath}>
-                    {repository.relativePath || repository.name}
+                    {workspaces.length > 0
+                      ? selectedWorkspace
+                        ? repository.name
+                        : `${repository.workspace} / ${repository.name}`
+                      : repository.relativePath || repository.name}
                   </option>
                 ))}
               </select>
@@ -702,7 +798,14 @@ export function App() {
           {loadError !== null && (
             <p role="alert" className="px-4 py-6 text-[#ff7b72]">{loadError}</p>
           )}
-          {loadError === null && repositoryList !== null && repositories.length === 0 && repositoryList.rootPath === null && (
+          {loadError === null && repositoryList !== null && repositories.length === 0 && workspaces.length > 0 && (
+            <p className="px-4 py-6 text-faint">
+              {selectedWorkspace
+                ? `No git repositories found in workspace ${selectedWorkspace}.`
+                : 'No git repositories found across the configured workspaces.'}
+            </p>
+          )}
+          {loadError === null && repositoryList !== null && repositories.length === 0 && workspaces.length === 0 && repositoryList.rootPath === null && (
             <p className="px-4 py-6 text-faint">
               None of the paths in the server's repositories file (
               <code className="font-mono text-dim">GIT_GRAPH_REPOSITORIES_FILE</code>) is a git repository.

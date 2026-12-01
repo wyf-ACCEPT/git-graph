@@ -10,7 +10,7 @@ const sanitizeError = (text: string) => text.replace(/(https?:\/\/)[^\s/]*@/gi, 
 
 /** Only the download phase is timed out; never terminate a working-tree update. */
 export function fetchRemote(path: string, remote: string, timeoutMs: number): Promise<GitOutput> {
-  return runRemoteCommand(path, ['fetch', '--quiet', '--no-recurse-submodules', '--no-write-fetch-head', '--', remote], timeoutMs,
+  return runRemoteCommand(path, ['-c', 'http.version=HTTP/1.1', 'fetch', '--quiet', '--no-recurse-submodules', '--no-write-fetch-head', '--', remote], timeoutMs,
     'The remote fetch timed out. No local fast-forward was attempted.')
 }
 
@@ -174,7 +174,7 @@ export function createPullService({ resolveRepository, runGit, busyRepositories,
         // overrides custom fetch destinations, and never writes refs/heads.
         // Explicit remote iteration also includes remotes marked skipFetchAll.
         fetched = true
-        const download = await runRemoteCommand(path, ['-c', 'fetch.pruneTags=false', 'fetch', '--quiet', '--prune', '--no-prune-tags', '--refmap=', '--no-recurse-submodules', '--no-write-fetch-head', '--', remote,
+        const download = await runRemoteCommand(path, ['-c', 'http.version=HTTP/1.1', '-c', 'fetch.pruneTags=false', 'fetch', '--quiet', '--prune', '--no-prune-tags', '--refmap=', '--no-recurse-submodules', '--no-write-fetch-head', '--', remote,
           `+refs/heads/*:refs/remotes/${remote}/*`], networkTimeoutMs, `Fetching ${remote} timed out. Some remote refs may have updated; local branches are unchanged.`)
         if (download.exitCode !== 0) failures.push(`${remote}: ${download.stderr || 'fetch failed'}`)
       }

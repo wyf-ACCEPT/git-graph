@@ -41,7 +41,7 @@ export async function runRemoteCommand(path: string, args: string[], timeoutMs: 
   }
 }
 
-export function createPullService({ resolveRepository, runGit, busyRepositories, now = Date.now, networkTimeoutMs = 30_000 }: {
+export function createPullService({ resolveRepository, runGit, busyRepositories, now = Date.now, networkTimeoutMs = 600_000 }: {
   resolveRepository: (identifier: string) => Promise<Repository | undefined>
   runGit: RunGit
   busyRepositories: Set<string>

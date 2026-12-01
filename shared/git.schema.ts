@@ -60,8 +60,18 @@ export const RepositorySummarySchema = z.object({
         'itself is the repository. Serving a repositories file (`GIT_GRAPH_REPOSITORIES_FILE`), it is ' +
         'the absolute path the file names, normalised.',
     ),
+  workspace: z
+    .string()
+    .optional()
+    .describe('Workspace label when the server aggregates multiple workspaces (such as Herdr spaces).'),
 })
 export type RepositorySummary = z.infer<typeof RepositorySummarySchema>
+
+export const WorkspaceSummarySchema = z.object({
+  name: z.string().min(1).describe('Display name of the workspace (e.g. Herdr space name).'),
+  path: z.string().min(1).describe('Canonical root folder of the workspace on disk.'),
+})
+export type WorkspaceSummary = z.infer<typeof WorkspaceSummarySchema>
 
 export const RepositoryListSchema = z.object({
   rootPath: z
@@ -70,14 +80,18 @@ export const RepositoryListSchema = z.object({
     .default(null)
     .describe(
       'Absolute path of the served root on the local machine, or null when the server serves the ' +
-        'explicit list of a repositories file instead of scanning a root (ADR-0024).',
+        'explicit list of a repositories file or multi-workspace set instead of scanning a single root (ADR-0024).',
     ),
+  workspaces: z
+    .array(WorkspaceSummarySchema)
+    .optional()
+    .describe('Served workspaces when running in multi-workspace mode.'),
   repositories: z
     .array(RepositorySummarySchema)
     .default([])
     .describe(
-      'The served git repositories — found at the served root or as its direct children, or named by ' +
-        'the repositories file — sorted by name.',
+      'The served git repositories — found at the served root or as its direct children, named by ' +
+        'the repositories file, or discovered across configured workspaces.',
     ),
 })
 export type RepositoryList = z.infer<typeof RepositoryListSchema>

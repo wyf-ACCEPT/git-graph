@@ -32,12 +32,18 @@ export function createBranchSyncService({ resolveRepository, runGit, busyReposit
     const repo = await resolveRepository(id)
     if (!repo) return null
     const status = (await inspect(repo.absolutePath, originBranch)).status
-    const [refs, head] = await Promise.all([
+    const [refs, head, working] = await Promise.all([
       runGit(repo.absolutePath, ['for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads', 'refs/remotes', 'refs/tags']),
       runGit(repo.absolutePath, ['rev-parse', '--verify', 'HEAD']),
+      runGit(repo.absolutePath, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none']),
     ])
     if (refs.exitCode !== 0) throw new Error('Could not inspect repository refs.')
-    const revision = createHash('sha256').update(refs.stdout).update(head.stdout).update(status.branch ?? '').digest('hex')
+    const revision = createHash('sha256')
+      .update(refs.stdout)
+      .update(head.stdout)
+      .update(working.exitCode === 0 ? working.stdout : '')
+      .update(status.branch ?? '')
+      .digest('hex')
     return { ...status, revision }
   }
   async function push(id: string, expectedBranch: string) {

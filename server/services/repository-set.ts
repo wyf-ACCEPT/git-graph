@@ -2,7 +2,7 @@ import { repositoryActivity } from './repository-activity'
 import { existsSync, readFileSync } from 'node:fs'
 import { readdir, realpath } from 'node:fs/promises'
 import { basename, isAbsolute, join, relative, resolve } from 'node:path'
-import type { RepositorySummary } from '../../shared/git.schema'
+import type { RepositorySummary, WorkspaceSummary } from '../../shared/git.schema'
 
 // Which repositories this server serves — the membership every request's
 // repository identifier is re-validated against before anything reaches git.
@@ -29,8 +29,10 @@ import type { RepositorySummary } from '../../shared/git.schema'
 export type ServedRepository = RepositorySummary & { absolutePath: string }
 
 export type ServedRepositoryListing = {
-  /** The scanned root, or null when the set is an explicit list. */
+  /** The scanned root, or null when the set is an explicit list or multi-workspace set. */
   rootPath: string | null
+  /** Present when serving multiple named workspaces (e.g. Herdr spaces). */
+  workspaces?: WorkspaceSummary[]
   repositories: ServedRepository[]
 }
 

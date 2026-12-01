@@ -13,22 +13,26 @@ repo=""
 root="${PWD:A}"
 action=start
 explicit_root=false
+GLOBAL_PORT="${GIT_GRAPH_GLOBAL_PORT:-3107}"
+LAUNCHD_LABEL="com.pland.git-graph"
+
 usage(){ cat <<'USAGE'
 Usage: gg [ROOT] [--repo NAME] [--port PORT]
        gg [ROOT] --status | --stop | --restart | --logs [N] | --help
 
-The default ROOT is the current Git repository, or the current directory when
-outside Git. gg lists the root and immediate child repositories and reuses one server per root.
-Different roots use independent ports. Explicit --port pins an exact port.
-The URL is copied to the clipboard. Ask the current Codex agent to open it in
-the current conversation's right panel.
+When the persistent Herdr multi-workspace daemon is running on port 3107, gg
+resolves ROOT against all served Herdr workspaces and copies the deep link
+without spawning an extra server. Directories outside served workspaces fall
+back to an isolated per-root server with persistent state under ~/.local/state.
 
 Examples:
-  cd ~/src && gg
-  gg ~/src --repo example-repository
+  gg
+  gg ~/Desktop/Research/Sessions/6y-AltHistoryVideos
   gg --status
+  gg --restart
 USAGE
 }
+
 while (( $# )); do
  case "$1" in
   --help|-h) usage; exit 0;;
@@ -45,6 +49,7 @@ while (( $# )); do
  esac
  shift
 done
+
 [[ -x "$BUN" ]] || { print -u2 "gg: missing local Bun runtime"; exit 1; }
 [[ -d "$root" ]] || { print -u2 "gg: root is not a directory: $root"; exit 2; }
 if [[ "$explicit_root" == false ]]; then
@@ -54,9 +59,80 @@ fi
 if [[ -n "$PORT" ]]; then
  [[ "$PORT" == <-> ]] && (( PORT > 0 && PORT < 65536 )) || { print -u2 'gg: invalid port'; exit 2; }
 fi
+
+# Prefer the persistent multi-workspace Herdr daemon when no custom port is pinned.
+if [[ -z "$PORT" ]]; then
+ global_url="http://127.0.0.1:${GLOBAL_PORT}"
+ status_json="$(curl -fsS --max-time 1 "${global_url}/api/status" 2>/dev/null || true)"
+ is_multi="$("$BUN" -e '
+  const raw = process.argv[1] || "";
+  if (!raw) process.exit(1);
+  try {
+    const s = JSON.parse(raw);
+    if (s.name === "git-graph" && s.root === null && s.repositoriesFile === null) {
+      console.log(String(s.pid || ""));
+      process.exit(0);
+    }
+  } catch {}
+  process.exit(1);
+ ' "$status_json" 2>/dev/null || true)"
+
+ if [[ -n "$is_multi" ]]; then
+  if [[ "$action" == "logs" ]]; then
+   log_file="$HOME/Library/Logs/GitGraph/server.log"
+   err_file="$HOME/Library/Logs/GitGraph/server-error.log"
+   [[ -f "$log_file" ]] && tail -n "${logs:-200}" "$log_file"
+   [[ -f "$err_file" && -s "$err_file" ]] && tail -n 50 "$err_file"
+   exit 0
+  fi
+  if [[ "$action" == "restart" ]]; then
+   launchctl kickstart -k "gui/$(id -u)/${LAUNCHD_LABEL}"
+   for _ in {1..25}; do
+    curl -fsS --max-time 1 "${global_url}/api/health" >/dev/null 2>&1 && break
+    sleep 0.2
+   done
+  fi
+  if [[ "$action" == "stop" ]]; then
+   print "gg: global Herdr daemon (${LAUNCHD_LABEL}) is managed by launchd on ${global_url}"
+   print "gg: to unload temporarily: launchctl bootout gui/$(id -u)/${LAUNCHD_LABEL}"
+   exit 0
+  fi
+  resolved_url="$("$BUN" -e '
+   const [base, targetPath, explicitRepo] = process.argv.slice(1);
+   const res = await fetch(`${base}/api/git/resolve?${new URLSearchParams({ path: targetPath })}`);
+   if (!res.ok) process.exit(1);
+   const data = await res.json();
+   const u = new URL(base);
+   if (data.workspace) u.searchParams.set("workspace", data.workspace);
+   const chosenRepo = explicitRepo
+     ? (data.workspace && !explicitRepo.includes("/") ? `${data.workspace}/${explicitRepo}` : explicitRepo)
+     : data.repo;
+   if (chosenRepo) u.searchParams.set("repo", chosenRepo);
+   console.log(u.href);
+  ' "$global_url" "$root" "$repo" 2>/dev/null || true)"
+
+  if [[ -n "$resolved_url" ]]; then
+   if [[ "$action" == "status" ]]; then
+    print "gg: global Herdr daemon serving at ${global_url} (pid ${is_multi})"
+    print "gg: target URL ${resolved_url}"
+    exit 0
+   fi
+   print -rn -- "$resolved_url" | pbcopy 2>/dev/null || true
+   print "gg: Git Graph ready at $resolved_url"
+   print "gg: URL copied to clipboard"
+   exit 0
+  elif [[ "$action" == "status" ]]; then
+   print "gg: global Herdr daemon active at ${global_url} (pid ${is_multi}); $root is outside configured workspaces"
+  fi
+ fi
+fi
+
+# Fallback: isolated per-root server with persistent state outside /tmp.
+STATE_BASE="${XDG_RUNTIME_DIR:-$HOME/.local/state/git-graph}"
+mkdir -p "$STATE_BASE"
 cd "$APP_DIR"
 if [[ "$action" == logs ]]; then repo="$logs"; fi
-result="$(env NODE_ENV=production GIT_GRAPH_WORKSPACE_ROOT="$root" "$BUN" dist/server/cli.js workspace "$action" "$repo" "$PORT")"
+result="$(env NODE_ENV=production XDG_RUNTIME_DIR="$STATE_BASE" GIT_GRAPH_WORKSPACE_ROOT="$root" "$BUN" dist/server/cli.js workspace "$action" "$repo" "$PORT")"
 if [[ "$action" != start && "$action" != restart ]]; then print -r -- "$result"; exit 0; fi
 print -rn -- "$result" | pbcopy 2>/dev/null || true
 print "gg: Git Graph ready at $result"

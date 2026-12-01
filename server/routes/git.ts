@@ -1,7 +1,9 @@
 import { Elysia } from 'elysia'
+import { z } from 'zod/v4'
 import { ActionPreviewRequestSchema, ActionPreviewSchema, ActionExecuteRequestSchema, ActionResultSchema, OperationStateSchema } from '../../shared/repositoryActions'
 import { BranchSyncQuerySchema, BranchSyncSchema, PushRequestSchema, PushResultSchema } from '../../shared/branchSync'
-import { additionalAllowedHosts, allowedOrigins, servedRepositories } from '../config'
+import { additionalAllowedHosts, allowedOrigins, backgroundFetchEnabled, servedRepositories } from '../config'
+import { createBackgroundSync } from '../services/backgroundSync'
 import { checkMutationRequest } from '../services/mutation-guard'
 import { FetchRequestSchema, PullRequestSchema, PullResultSchema } from '../../shared/pull'
 import {
@@ -39,6 +41,21 @@ import {
 // Created at startup so a bad GIT_GRAPH_ROOT or repositories file crashes the
 // boot, not a request.
 const gitService = createGitService({ repositories: servedRepositories })
+const backgroundSync = createBackgroundSync({
+  listRepositories: () => gitService.listRepositories(),
+  fetchAll: (repoId, options) => gitService.fetchAll(repoId, options),
+})
+if (backgroundFetchEnabled) {
+  backgroundSync.start()
+}
+
+const ResolvePathQuerySchema = z.object({
+  path: z.string().min(1).describe('Local filesystem path to resolve against served workspaces and repositories.'),
+})
+const ResolvePathResponseSchema = z.object({
+  workspace: z.string().nullable(),
+  repo: z.string().nullable(),
+})
 
 function failureStatusAndMessage(
   reason: ReadCommitLogFailureReason,
@@ -195,8 +212,25 @@ export const gitRoutes = new Elysia()
     },
   )
   .get(
+    '/api/git/resolve',
+    async ({ query, status }) => {
+      const resolved = await gitService.resolveLocalPath(query.path)
+      if (!resolved) return status(404, { error: 'Path is not inside any served repository or workspace.' })
+      return resolved
+    },
+    {
+      query: ResolvePathQuerySchema,
+      response: { 200: ResolvePathResponseSchema, 404: GitErrorSchema },
+      detail: {
+        tags: ['git'],
+        summary: 'Resolve a local directory path to its served workspace and repository identifier',
+      },
+    },
+  )
+  .get(
     '/api/git/log',
     async ({ query, status }) => {
+      backgroundSync.touch(query.repo)
       const result = await gitService.readCommitLog(query.repo, { limit: query.limit })
       if (!result.ok) {
         const { statusCode, message } = failureStatusAndMessage(result.reason, query.repo, result.detail)
@@ -526,6 +560,7 @@ export const gitRoutes = new Elysia()
   )
 
   .get('/api/git/branch-sync', async ({ query, status }) => {
+    backgroundSync.touch(query.repo)
     const result = await gitService.branchSync(query.repo, query.originBranch)
     return result ?? status(404, { error: 'No such repository among those served.' })
   }, { query: BranchSyncQuerySchema, response: { 200: BranchSyncSchema, 404: GitErrorSchema } })

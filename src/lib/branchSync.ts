@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { BranchSync } from '../../shared/branchSync'
 import { fetchBranchSync } from './api'
 
-export const BRANCH_SYNC_INTERVAL_MS = 15_000
+export const BRANCH_SYNC_INTERVAL_MS = 5_000
 
 /** Keep the graph and its action availability in step with external Git writers. */
 export function useBranchSync({ repository, version, onRepositoryChange, request = fetchBranchSync }: {
@@ -35,10 +35,21 @@ export function useBranchSync({ repository, version, onRepositoryChange, request
       }
     }
     const onFocus = () => { void refresh() }
+    const onVisibility = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        void refresh()
+      }
+    }
     void refresh()
     const timer = setInterval(() => { void refresh() }, BRANCH_SYNC_INTERVAL_MS)
     window.addEventListener('focus', onFocus)
-    return () => { active = false; clearInterval(timer); window.removeEventListener('focus', onFocus) }
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      active = false
+      clearInterval(timer)
+      window.removeEventListener('focus', onFocus)
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility)
+    }
   }, [repository, version, request])
 
   return observation?.repository === repository ? observation.status : null

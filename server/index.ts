@@ -62,6 +62,7 @@ const app = new Elysia({ nativeStaticResponse: false })
   .onRequest(({ request, set }) => {
     const url = new URL(request.url)
     if (!url.pathname.startsWith('/api/git/')) return
+    if (config.GIT_GRAPH_WORKSPACES !== '') return
     const expectedRoot = url.searchParams.get('root')
     const rootRequired = Boolean(process.env.GIT_GRAPH_WORKSPACE_ROOT)
     if (expectedRoot === null && !rootRequired) return
@@ -145,7 +146,7 @@ const app = new Elysia({ nativeStaticResponse: false })
         startedAt: processStartedAt.toISOString(),
         host: config.HOST,
         port: boundPort,
-        root: config.GIT_GRAPH_REPOSITORIES_FILE === '' ? config.GIT_GRAPH_ROOT : null,
+        root: config.GIT_GRAPH_REPOSITORIES_FILE === '' && config.GIT_GRAPH_WORKSPACES === '' ? config.GIT_GRAPH_ROOT : null,
         repositoriesFile: config.GIT_GRAPH_REPOSITORIES_FILE === '' ? null : resolve(config.GIT_GRAPH_REPOSITORIES_FILE),
         allowedOrigins,
       }

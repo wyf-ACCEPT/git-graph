@@ -1,4 +1,5 @@
-import { join } from 'node:path'
+import { realpath } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
 import { COMMIT_LOG_ARGUMENTS, parseGitLog } from '../../shared/gitLog'
 import {
   COMMIT_DETAIL_ARGUMENTS,
@@ -144,11 +145,50 @@ export function createGitService({ repositories: repositorySet, now, networkTime
   const { pull, fetchAll } = createPullService({ resolveRepository, runGit, busyRepositories, now, networkTimeoutMs })
   /** The served repositories as the listing route reports them (no disk paths). */
   async function listRepositories(): Promise<RepositoryList> {
-    const { rootPath, repositories } = await repositorySet.list()
-    return {
-      rootPath,
-      repositories: repositories.map(({ name, relativePath }) => ({ name, relativePath })),
+    const { rootPath, workspaces, repositories } = await repositorySet.list()
+    const mapped = repositories.map(({ name, relativePath, workspace }) =>
+      workspace === undefined ? { name, relativePath } : { name, relativePath, workspace },
+    )
+    return workspaces === undefined
+      ? { rootPath, repositories: mapped }
+      : { rootPath, workspaces, repositories: mapped }
+  }
+
+  /**
+   * Resolve a local directory path (e.g. from `gg` in a terminal) against the
+   * served repositories and workspaces without exposing unserved paths.
+   */
+  async function resolveLocalPath(targetPath: string): Promise<{ workspace: string | null; repo: string | null } | null> {
+    if (!targetPath) return null
+    const normalized = await realpath(resolve(targetPath)).catch(() => resolve(targetPath))
+    const { workspaces, repositories } = await repositorySet.list({ sortByActivity: true })
+    const candidates = await Promise.all(
+      repositories.map(async (repo) => ({
+        repo,
+        real: await realpath(repo.absolutePath).catch(() => resolve(repo.absolutePath)),
+      })),
+    )
+    // Deepest repository containing targetPath wins (handles nested repos cleanly).
+    candidates.sort((a, b) => b.real.length - a.real.length)
+    const matchedRepo = candidates.find(({ real }) => normalized === real || normalized.startsWith(`${real}/`))
+    if (matchedRepo) {
+      return {
+        workspace: matchedRepo.repo.workspace ?? null,
+        repo: matchedRepo.repo.relativePath,
+      }
     }
+    if (workspaces) {
+      const sortedWs = [...workspaces].sort((a, b) => b.path.length - a.path.length)
+      const matchedWs = sortedWs.find((ws) => normalized === ws.path || normalized.startsWith(`${ws.path}/`))
+      if (matchedWs) {
+        const firstInWs = repositories.find((r) => r.workspace === matchedWs.name)
+        return {
+          workspace: matchedWs.name,
+          repo: firstInWs?.relativePath ?? null,
+        }
+      }
+    }
+    return null
   }
 
   /**
@@ -163,8 +203,10 @@ export function createGitService({ repositories: repositorySet, now, networkTime
   /** Run git in a resolved repository and collect its output. */
   async function runGit(repositoryPath: string, gitArguments: string[]) {
     const gitProcess = Bun.spawn(['git', '-C', repositoryPath, ...gitArguments], {
+      stdin: 'ignore',
       stdout: 'pipe',
       stderr: 'pipe',
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_EDITOR: 'true' },
     })
     const [stdout, stderr, exitCode] = await Promise.all([
       new Response(gitProcess.stdout).text(),
@@ -986,6 +1028,7 @@ export function createGitService({ repositories: repositorySet, now, networkTime
     executeAction,
     operationState,
     listRepositories,
+    resolveLocalPath,
     readCommitLog,
     readCommitDetail,
     readFileDiff,

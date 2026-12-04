@@ -1,9 +1,8 @@
 import { existsSync, readFileSync } from 'node:fs'
-import { readdir, realpath } from 'node:fs/promises'
+import { lstat, readdir, readFile, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, isAbsolute, join, relative, resolve } from 'node:path'
 import type { WorkspaceSummary } from '../../shared/git.schema'
-import { repositoryActivity } from './repository-activity'
 import { isGitRepository, type RepositorySet, type ServedRepository, type ServedRepositoryListing } from './repository-set'
 
 const SKIPPED_DIRECTORIES = new Set([
@@ -176,6 +175,7 @@ async function scanWorkspaceRoot(
             relativePath: identifier,
             workspace: workspace.name,
             absolutePath: dir,
+            realPath: real,
           })
         }
       }
@@ -196,6 +196,7 @@ async function scanWorkspaceRoot(
               relativePath: `${workspace.name}/${entry.name}`,
               workspace: workspace.name,
               absolutePath: target,
+              realPath: target,
             })
           }
         }
@@ -205,18 +206,78 @@ async function scanWorkspaceRoot(
   return found
 }
 
+/**
+ * Lightweight code-activity timestamp using `.git` metadata mtimes (`logs/HEAD`,
+ * `index`, `HEAD`, and top-level worktree directory) without spawning `git`
+ * subprocesses. Pure `git fetch` updates `FETCH_HEAD` / `refs/remotes` rather
+ * than `logs/HEAD` or `index`, so background fetches do not skew ordering.
+ */
+export async function fastRepositoryActivity(repositoryPath: string): Promise<number> {
+  const dotGitPath = join(repositoryPath, '.git')
+  const dotGitStat = await lstat(dotGitPath).catch(() => null)
+  if (!dotGitStat) return 0
+
+  let gitDir = dotGitPath
+  if (dotGitStat.isFile()) {
+    const pointerText = await readFile(dotGitPath, 'utf8').catch(() => '')
+    const gitdirLine = pointerText
+      .split(/\r?\n/)
+      .find((line) => line.startsWith('gitdir:'))
+    if (gitdirLine) {
+      const rawTarget = gitdirLine.slice('gitdir:'.length).trim()
+      if (rawTarget) gitDir = resolve(repositoryPath, rawTarget)
+    }
+  }
+
+  const [logsHeadStat, indexStat, headStat, rootStat] = await Promise.all([
+    lstat(join(gitDir, 'logs', 'HEAD')).catch(() => null),
+    lstat(join(gitDir, 'index')).catch(() => null),
+    lstat(join(gitDir, 'HEAD')).catch(() => null),
+    lstat(repositoryPath).catch(() => null),
+  ])
+
+  return Math.max(
+    dotGitStat.mtimeMs,
+    logsHeadStat?.mtimeMs ?? 0,
+    indexStat?.mtimeMs ?? 0,
+    headStat?.mtimeMs ?? 0,
+    rootStat?.mtimeMs ?? 0,
+  )
+}
+
+type WorkspaceCacheSnapshot = {
+  sorted: ServedRepositoryListing
+  unsorted: ServedRepositoryListing
+  byId: Map<string, ServedRepository>
+  refreshedAt: number
+}
+
+const DEFAULT_STALE_AFTER_MS = 15_000
+const DEFAULT_REFRESH_INTERVAL_MS = 30_000
+const DEFAULT_MISS_COOLDOWN_MS = 1_000
+
 export function createWorkspacesRepositorySet({
   workspacesSpec,
   herdrStateDir = '',
   maxDepth = 2,
+  staleAfterMs = DEFAULT_STALE_AFTER_MS,
+  refreshIntervalMs = DEFAULT_REFRESH_INTERVAL_MS,
+  missCooldownMs = DEFAULT_MISS_COOLDOWN_MS,
+  warmOnCreate = true,
+  now = Date.now,
 }: {
   workspacesSpec: string
   herdrStateDir?: string
   maxDepth?: number
+  staleAfterMs?: number
+  refreshIntervalMs?: number
+  missCooldownMs?: number
+  warmOnCreate?: boolean
+  now?: () => number
 }): RepositorySet {
   const initialConfigured = parseWorkspacesSpec(workspacesSpec)
 
-  async function discover(sortByActivity = true): Promise<ServedRepositoryListing> {
+  async function buildSnapshot(): Promise<WorkspaceCacheSnapshot> {
     const configured = parseWorkspacesSpec(workspacesSpec)
     const liveHerdr = discoverHerdrSpaces(herdrStateDir)
     const workspaces = mergeWorkspaces(configured, liveHerdr)
@@ -231,39 +292,143 @@ export function createWorkspacesRepositorySet({
       perWorkspace.set(ws.name, repos)
     }
 
-    const repositories: ServedRepository[] = []
+    const discovered: ServedRepository[] = []
     for (const ws of workspaces) {
-      repositories.push(...(perWorkspace.get(ws.name) ?? []))
-    }
-
-    if (!sortByActivity) {
-      repositories.sort((a, b) => a.relativePath.localeCompare(b.relativePath))
-      return { rootPath: null, workspaces, repositories }
+      discovered.push(...(perWorkspace.get(ws.name) ?? []))
     }
 
     const activity = new Map<string, number>()
-    for (let offset = 0; offset < repositories.length; offset += 8) {
-      await Promise.all(repositories.slice(offset, offset + 8).map(async (repo) => {
-        activity.set(repo.relativePath, await repositoryActivity(repo.absolutePath))
-      }))
+    for (let offset = 0; offset < discovered.length; offset += 16) {
+      await Promise.all(
+        discovered.slice(offset, offset + 16).map(async (repo) => {
+          activity.set(repo.relativePath, await fastRepositoryActivity(repo.absolutePath))
+        }),
+      )
     }
-    repositories.sort(
+
+    const sortedRepositories = [...discovered].sort(
       (a, b) =>
         (activity.get(b.relativePath) ?? 0) - (activity.get(a.relativePath) ?? 0) ||
         a.relativePath.localeCompare(b.relativePath),
     )
-    return { rootPath: null, workspaces, repositories }
+    const unsortedRepositories = [...discovered].sort((a, b) =>
+      a.relativePath.localeCompare(b.relativePath),
+    )
+    const byId = new Map<string, ServedRepository>()
+    for (const repo of sortedRepositories) {
+      byId.set(repo.relativePath, repo)
+    }
+
+    return {
+      sorted: { rootPath: null, workspaces, repositories: sortedRepositories },
+      unsorted: { rootPath: null, workspaces, repositories: unsortedRepositories },
+      byId,
+      refreshedAt: now(),
+    }
   }
 
-  let inFlight: Promise<ServedRepositoryListing> | null = null
+  let cached: WorkspaceCacheSnapshot | null = null
+  let inFlight: Promise<WorkspaceCacheSnapshot> | null = null
+  let pendingForce: Promise<WorkspaceCacheSnapshot> | null = null
+  let missRefreshPromise: Promise<WorkspaceCacheSnapshot> | null = null
+  let lastMissRefreshAt = -Infinity
+
+  function ensureRefresh(): Promise<WorkspaceCacheSnapshot> {
+    if (inFlight === null) {
+      inFlight = buildSnapshot()
+        .then((snapshot) => {
+          cached = snapshot
+          return snapshot
+        })
+        .finally(() => {
+          inFlight = null
+        })
+    }
+    return inFlight
+  }
+
+  function triggerBackgroundRefresh(): void {
+    if (inFlight !== null) return
+    void ensureRefresh().catch(() => {
+      // Background refresh failures keep serving the last good snapshot.
+    })
+  }
+
+  function forceRefreshSnapshot(): Promise<WorkspaceCacheSnapshot> {
+    if (inFlight === null) {
+      return ensureRefresh()
+    }
+    pendingForce ??= inFlight
+      .catch(() => null)
+      .then(() => ensureRefresh())
+      .finally(() => {
+        pendingForce = null
+      })
+    return pendingForce
+  }
+
+  let refreshTimer: ReturnType<typeof setInterval> | null = null
+  if (refreshIntervalMs > 0) {
+    refreshTimer = setInterval(triggerBackgroundRefresh, refreshIntervalMs)
+    refreshTimer.unref?.()
+  }
+  if (warmOnCreate) {
+    triggerBackgroundRefresh()
+  }
+
   const label = initialConfigured.map((w) => w.name).join(', ') || 'Herdr workspaces'
 
   return {
     description: `workspaces (${label})`,
-    list(options) {
-      if (options?.sortByActivity === false) return discover(false)
-      inFlight ??= discover(true).finally(() => { inFlight = null })
-      return inFlight
+    async list(options) {
+      if (options?.forceRefresh) {
+        const fresh = await forceRefreshSnapshot()
+        return options.sortByActivity === false ? fresh.unsorted : fresh.sorted
+      }
+      if (cached !== null) {
+        if (now() - cached.refreshedAt >= staleAfterMs) {
+          triggerBackgroundRefresh()
+        }
+        return options?.sortByActivity === false ? cached.unsorted : cached.sorted
+      }
+      const initial = await ensureRefresh()
+      return options?.sortByActivity === false ? initial.unsorted : initial.sorted
+    },
+    async resolveById(repositoryIdentifier) {
+      const snap = cached ?? (await ensureRefresh())
+      if (cached !== null && now() - cached.refreshedAt >= staleAfterMs) {
+        triggerBackgroundRefresh()
+      }
+      const hit = snap.byId.get(repositoryIdentifier)
+      if (hit) {
+        if (isGitRepository(hit.absolutePath)) return hit
+        const fresh = await forceRefreshSnapshot()
+        const revalidated = fresh.byId.get(repositoryIdentifier)
+        return revalidated && isGitRepository(revalidated.absolutePath) ? revalidated : undefined
+      }
+      if (missRefreshPromise !== null) {
+        const fresh = await missRefreshPromise
+        return fresh.byId.get(repositoryIdentifier)
+      }
+      if (now() - lastMissRefreshAt >= missCooldownMs) {
+        missRefreshPromise = forceRefreshSnapshot().finally(() => {
+          lastMissRefreshAt = now()
+          missRefreshPromise = null
+        })
+        const fresh = await missRefreshPromise
+        return fresh.byId.get(repositoryIdentifier)
+      }
+      return undefined
+    },
+    async refresh() {
+      const fresh = await forceRefreshSnapshot()
+      return fresh.sorted
+    },
+    dispose() {
+      if (refreshTimer !== null) {
+        clearInterval(refreshTimer)
+        refreshTimer = null
+      }
     },
   }
 }

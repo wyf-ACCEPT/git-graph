@@ -1,5 +1,5 @@
 import { WorkingTreeDetailPanel } from './components/WorkingTreeDetailPanel'
-import { initialMultiWorkspaceSelection, initialRepository } from './lib/workspace'
+import { initialMultiWorkspaceSelection, initialRepository, optimisticInitialSelection } from './lib/workspace'
 import type { OperationState, ActionResult } from '../shared/repositoryActions'
 import type { GitMenuEntry } from '../shared/gitActions'
 import { RepositoryActionDialog, type ActionSeed } from './components/RepositoryActionDialog'
@@ -65,10 +65,11 @@ export function App() {
   const { themeMode, setThemeMode, resolvedTheme } = useTheme()
   const { detailLayout, setDetailLayout } = useDetailLayout()
   const [repositoryList, setRepositoryList] = useState<RepositoryList | null>(null)
-  const [selectedWorkspace, setSelectedWorkspace] = useState<string>('')
+  const [selectedWorkspace, setSelectedWorkspace] = useState<string>(() => optimisticInitialSelection().workspace)
   // The selected repository's relativePath — '' is a valid value (the served
-  // root itself is a repository), so "nothing selected" is null.
-  const [selectedRepository, setSelectedRepository] = useState<string | null>(null)
+  // root itself is a repository), so "nothing selected" is null. Pre-seeded from
+  // `?repo=` at `t = 0ms` so `/api/git/log` runs in parallel with `/api/git/repos`.
+  const [selectedRepository, setSelectedRepository] = useState<string | null>(() => optimisticInitialSelection().repository)
   const [commitLog, setCommitLog] = useState<CommitLog | null>(null)
   // Branches of the selected repository — the default one is the base a "compare
   // against main" affordance diffs against, and knowing it lets the panel hide
@@ -118,13 +119,15 @@ export function App() {
   const [syncRunning, setSyncRunning] = useState(false)
   const syncInFlight = useRef(false)
   const checkoutInFlight = useRef(false)
+  const repositoryListLoaded = useRef(false)
+  const optimisticLogFailed = useRef(false)
   const currentRepository = useRef(selectedRepository)
   currentRepository.current = selectedRepository
   const refreshRepository = useCallback(() => setRepositoryVersion(version => version + 1), [])
   const sync = useBranchSync({ repository: selectedRepository, version: repositoryVersion, onRepositoryChange: refreshRepository })
   const autoPull = useAutoPull({
     repository: selectedRepository,
-    repositoryKey: selectedRepository === null ? null : JSON.stringify([repositoryList?.rootPath, selectedRepository]),
+    repositoryKey: repositoryList === null || selectedRepository === null ? null : JSON.stringify([repositoryList.rootPath, selectedRepository]),
     paused: pendingAction !== null || actionRunning || operationState?.operation != null || isCheckingOut || syncRunning || pendingPull !== null || pendingCheckout !== null || contextMenu !== null,
     onRefresh: refreshRepository,
   })
@@ -140,21 +143,33 @@ export function App() {
 
   useEffect(() => {
     const loadRepositories = async () => {
-      if (!new URLSearchParams(location.search).has('root')) {
-        const root = await fetchServerWorkspace()
-        if (root !== null) {
-          const url = new URL(location.href)
-          url.searchParams.set('root', root)
-          history.replaceState(null, '', `${url.pathname}${url.search}`)
+      try {
+        return await fetchRepositories()
+      } catch (error) {
+        if (
+          error instanceof GitRequestError &&
+          error.code === 'workspace_mismatch' &&
+          !new URLSearchParams(location.search).has('root')
+        ) {
+          const root = await fetchServerWorkspace()
+          if (root !== null) {
+            const url = new URL(location.href)
+            url.searchParams.set('root', root)
+            history.replaceState(null, '', `${url.pathname}${url.search}`)
+            return fetchRepositories()
+          }
         }
+        throw error
       }
-      return fetchRepositories()
     }
     loadRepositories()
       .then((list) => {
+        repositoryListLoaded.current = true
         setRepositoryList(list)
+        let resolvedRepo: string | null
         if (list.workspaces && list.workspaces.length > 0) {
           const resolved = initialMultiWorkspaceSelection(list, location.search)
+          resolvedRepo = resolved.repository
           setSelectedWorkspace(resolved.workspace)
           setSelectedRepository(resolved.repository)
           const url = new URL(location.href)
@@ -163,23 +178,41 @@ export function App() {
           else url.searchParams.delete('workspace')
           if (resolved.repository !== null) url.searchParams.set('repo', resolved.repository)
           history.replaceState(null, '', `${url.pathname}${url.search}`)
-          return
+        } else {
+          if (list.rootPath !== null) {
+            const url = new URL(location.href)
+            url.searchParams.set('root', list.rootPath)
+            history.replaceState(null, '', `${url.pathname}${url.search}`)
+          }
+          const requested = new URLSearchParams(location.search).get('repo')
+          resolvedRepo = initialRepository(list.repositories, requested)
+          setSelectedRepository(resolvedRepo)
         }
-        if (list.rootPath !== null) {
-          const url = new URL(location.href)
-          url.searchParams.set('root', list.rootPath)
-          history.replaceState(null, '', `${url.pathname}${url.search}`)
+        if (resolvedRepo === null) {
+          optimisticLogFailed.current = false
+          setLoadError(null)
+          setIsLoadingLog(false)
+        } else if (optimisticLogFailed.current && resolvedRepo === currentRepository.current) {
+          optimisticLogFailed.current = false
+          setRepositoryVersion((version) => version + 1)
+        } else {
+          optimisticLogFailed.current = false
         }
-        const requested = new URLSearchParams(location.search).get('repo')
-        setSelectedRepository(initialRepository(list.repositories, requested))
       })
-      .catch((error: Error) => setLoadError(error.message))
+      .catch((error: Error) => {
+        repositoryListLoaded.current = true
+        setLoadError(error.message)
+      })
   }, [])
 
   // Refresh repository and Herdr workspace discovery when the window regains focus.
   useEffect(() => {
     if (!repositoryList?.workspaces?.length) return
+    let lastFocusRefreshAt = 0
     const onFocus = () => {
+      const now = Date.now()
+      if (now - lastFocusRefreshAt < 5_000) return
+      lastFocusRefreshAt = now
       fetchRepositories()
         .then((list) => setRepositoryList(list))
         .catch(() => {})
@@ -195,10 +228,19 @@ export function App() {
     setLoadError(null)
     fetchCommitLog(selectedRepository)
       .then((log) => {
-        if (!cancelled) setCommitLog(log)
+        if (!cancelled) {
+          optimisticLogFailed.current = false
+          setCommitLog(log)
+        }
       })
       .catch((error: Error) => {
-        if (!cancelled) setLoadError(error.message)
+        if (cancelled) return
+        if (!repositoryListLoaded.current) {
+          // Defer surfacing an optimistic `?repo=` miss until `/api/git/repos` reconciles or confirms it.
+          optimisticLogFailed.current = true
+          return
+        }
+        setLoadError(error.message)
       })
       .finally(() => {
         if (!cancelled) setIsLoadingLog(false)
@@ -218,7 +260,16 @@ export function App() {
         if (!cancelled) setWorkingTree(tree)
       })
       .catch(() => {})
-    // Deep-linkable selection with natural back-button-free history.
+    return () => {
+      cancelled = true
+    }
+  }, [selectedRepository, repositoryVersion])
+
+  // Deep-linkable selection with natural back-button-free history. Kept separate
+  // from the commit-log effect so resolving `repositoryList` or switching the
+  // workspace filter never cancels an in-flight `fetchCommitLog`.
+  useEffect(() => {
+    if (selectedRepository === null || !repositoryListLoaded.current) return
     const parameters = new URLSearchParams(location.search)
     if (repositoryList?.workspaces?.length) {
       parameters.delete('root')
@@ -227,10 +278,7 @@ export function App() {
     }
     parameters.set('repo', selectedRepository)
     history.replaceState(null, '', `?${parameters}`)
-    return () => {
-      cancelled = true
-    }
-  }, [selectedRepository, selectedWorkspace, repositoryList?.workspaces?.length, repositoryVersion])
+  }, [selectedRepository, selectedWorkspace, repositoryList?.workspaces?.length])
 
   // Switching repositories invalidates any open commit — its hash belongs to
   // the previous history — and the branch listing and working tree, which are
@@ -710,16 +758,19 @@ export function App() {
               <select
                 className="rounded-md border border-line bg-canvas px-2 py-1 text-fg focus:border-accent focus:outline-none disabled:cursor-not-allowed disabled:opacity-45"
                 value={selectedRepository ?? ''}
-                disabled={repositories.length === 0}
+                disabled={repositories.length === 0 && selectedRepository === null}
                 // ADR-0025: disabled controls explain why, never vanish.
                 title={
-                  repositories.length === 0
+                  repositories.length === 0 && selectedRepository === null
                     ? 'no git repositories served — set GIT_GRAPH_ROOT or GIT_GRAPH_REPOSITORIES_FILE'
                     : undefined
                 }
                 onChange={(event) => setSelectedRepository(event.target.value)}
               >
-                {repositories.length === 0 && <option value="">no repositories found</option>}
+                {repositories.length === 0 && selectedRepository === null && <option value="">no repositories found</option>}
+                {repositories.length === 0 && selectedRepository !== null && (
+                  <option value={selectedRepository}>{selectedRepository}</option>
+                )}
                 {repositories.map((repository) => (
                   <option key={repository.relativePath} value={repository.relativePath}>
                     {workspaces.length > 0

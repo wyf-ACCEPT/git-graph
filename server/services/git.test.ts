@@ -1020,4 +1020,57 @@ describe('checkout', () => {
     expect(fixture.currentBranch()).toBe('main')
     expect(await Bun.file(join(fixture.repositoryPath, 'tracked.txt')).text()).toBe('uncommitted work\n')
   })
+
+  test('interleaves divergent branches chronologically with --date-order while keeping parents below children', async () => {
+    const repoDir = mkdtempSync(join(scratchRoot, 'date-order-'))
+    const commitAt = (iso: string, message: string) => {
+      const result = Bun.spawnSync(
+        [
+          'git',
+          '-C',
+          repoDir,
+          '-c',
+          'user.name=Test',
+          '-c',
+          'user.email=test@example.invalid',
+          'commit',
+          '--allow-empty',
+          '-m',
+          message,
+        ],
+        {
+          env: {
+            ...process.env,
+            GIT_CONFIG_GLOBAL: '/dev/null',
+            GIT_CONFIG_SYSTEM: '/dev/null',
+            GIT_AUTHOR_DATE: iso,
+            GIT_COMMITTER_DATE: iso,
+          },
+        },
+      )
+      if (result.exitCode !== 0) throw new Error(result.stderr.toString())
+    }
+
+    runGit(scratchRoot, 'init', '-b', 'main', repoDir)
+    commitAt('2026-12-03T03:00:00Z', 'shared base')
+    runGit(repoDir, 'checkout', '-b', 'opus/work')
+    commitAt('2026-12-03T04:00:00Z', 'opus older')
+    runGit(repoDir, 'checkout', 'main')
+    commitAt('2026-12-04T02:53:59Z', 'main middle')
+    runGit(repoDir, 'checkout', 'opus/work')
+    commitAt('2026-12-04T03:42:50Z', 'opus newest')
+
+    const repoId = repoDir.slice(scratchRoot.length + 1)
+    const gitService = createGitService({ repositories: createServedRootRepositorySet(scratchRoot) })
+    const result = await gitService.readCommitLog(repoId, { limit: 20 })
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+
+    expect(result.log.commits.map((c) => c.subject)).toEqual([
+      'opus newest',
+      'main middle',
+      'opus older',
+      'shared base',
+    ])
+  })
 })

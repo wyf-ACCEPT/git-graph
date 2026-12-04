@@ -7,7 +7,7 @@
 // https://pvigier.github.io/2019/05/06/commit-graph-drawing-algorithms.html
 //
 // Input MUST be in topological order (every commit appears above all of its
-// parents), which `git log --topo-order` guarantees.
+// parents), which both `git log --date-order` and `git log --topo-order` guarantee.
 //
 // We sweep top-to-bottom maintaining `activeLanes`: for each column, the hash
 // of the commit that column is currently waiting to reach (or null when free).

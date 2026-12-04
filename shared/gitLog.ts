@@ -22,7 +22,10 @@ export const COMMIT_LOG_ARGUMENTS = [
   // An unborn HEAD is normal for a repository with no commits yet.
   '--ignore-missing',
   'HEAD',
-  '--topo-order',
+  // `--date-order` still guarantees children appear above all of their parents
+  // (required by `shared/graphLayout.ts`), while interleaving divergent branches
+  // chronologically instead of grouping an entire unmerged branch block together.
+  '--date-order',
   `--pretty=format:${COMMIT_LOG_PRETTY_FORMAT}`,
   '--date=iso-strict',
   // `%d` honours `log.decorate`, and a user with `log.decorate=full` in their

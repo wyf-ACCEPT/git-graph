@@ -26,7 +26,7 @@ import {
   WORKING_SUMMARY_ARGUMENTS,
   isBinaryNoIndexPatch,
 } from '../../shared/workingTree'
-import type { RepositorySet, ServedRepository } from './repository-set'
+import { isGitRepository, type RepositorySet, type ServedRepository, type ServedRepositoryListing } from './repository-set'
 import { checkoutArguments, type ResolvedCheckout } from '../../shared/checkout'
 import { MAX_FILE_CHANGES, parseCommitFileChanges } from '../../shared/commitDetail'
 import { FIELD_SEPARATOR } from '../../shared/gitLog'
@@ -161,27 +161,42 @@ export function createGitService({ repositories: repositorySet, now, networkTime
   async function resolveLocalPath(targetPath: string): Promise<{ workspace: string | null; repo: string | null } | null> {
     if (!targetPath) return null
     const normalized = await realpath(resolve(targetPath)).catch(() => resolve(targetPath))
-    const { workspaces, repositories } = await repositorySet.list({ sortByActivity: true })
-    const candidates = await Promise.all(
-      repositories.map(async (repo) => ({
-        repo,
-        real: await realpath(repo.absolutePath).catch(() => resolve(repo.absolutePath)),
-      })),
-    )
-    // Deepest repository containing targetPath wins (handles nested repos cleanly).
-    candidates.sort((a, b) => b.real.length - a.real.length)
-    const matchedRepo = candidates.find(({ real }) => normalized === real || normalized.startsWith(`${real}/`))
+
+    async function findContainingRepo(listing: ServedRepositoryListing): Promise<ServedRepository | null> {
+      const candidates = await Promise.all(
+        listing.repositories.map(async (repo) => ({
+          repo,
+          real: repo.realPath ?? (await realpath(repo.absolutePath).catch(() => resolve(repo.absolutePath))),
+        })),
+      )
+      // Deepest repository containing targetPath wins (handles nested repos cleanly).
+      candidates.sort((a, b) => b.real.length - a.real.length)
+      for (const { repo, real } of candidates) {
+        if ((normalized === real || normalized.startsWith(`${real}/`)) && isGitRepository(repo.absolutePath)) {
+          return repo
+        }
+      }
+      return null
+    }
+
+    let listing = await repositorySet.list({ sortByActivity: true })
+    let matchedRepo = await findContainingRepo(listing)
+    if (!matchedRepo && repositorySet.refresh) {
+      // Re-scan once on repo miss so a brand-new `git init` directory is picked up immediately by `gg`.
+      listing = await repositorySet.refresh()
+      matchedRepo = await findContainingRepo(listing)
+    }
     if (matchedRepo) {
       return {
-        workspace: matchedRepo.repo.workspace ?? null,
-        repo: matchedRepo.repo.relativePath,
+        workspace: matchedRepo.workspace ?? null,
+        repo: matchedRepo.relativePath,
       }
     }
-    if (workspaces) {
-      const sortedWs = [...workspaces].sort((a, b) => b.path.length - a.path.length)
+    if (listing.workspaces) {
+      const sortedWs = [...listing.workspaces].sort((a, b) => b.path.length - a.path.length)
       const matchedWs = sortedWs.find((ws) => normalized === ws.path || normalized.startsWith(`${ws.path}/`))
       if (matchedWs) {
-        const firstInWs = repositories.find((r) => r.workspace === matchedWs.name)
+        const firstInWs = listing.repositories.find((r) => r.workspace === matchedWs.name)
         return {
           workspace: matchedWs.name,
           repo: firstInWs?.relativePath ?? null,
@@ -196,6 +211,9 @@ export function createGitService({ repositories: repositorySet, now, networkTime
    * re-validated against it, so arbitrary paths can never reach the shell.
    */
   async function resolveRepository(repositoryIdentifier: string): Promise<ServedRepository | undefined> {
+    if (repositorySet.resolveById) {
+      return repositorySet.resolveById(repositoryIdentifier)
+    }
     const { repositories } = await repositorySet.list({ sortByActivity: false })
     return repositories.find((candidate) => candidate.relativePath === repositoryIdentifier)
   }

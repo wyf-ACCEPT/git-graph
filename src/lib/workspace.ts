@@ -19,6 +19,21 @@ export function initialRepository(repositories: ReadonlyArray<{ relativePath: st
 }
 
 /**
+ * Extract an optimistic selection synchronously from `location.search` at `t = 0ms`
+ * so commit history, branches, and working-tree requests fire in parallel with
+ * `/api/git/repos` instead of waiting serially for repository discovery.
+ */
+export function optimisticInitialSelection(
+  search = typeof location === 'undefined' ? '' : location.search,
+): { workspace: string; repository: string | null } {
+  const params = new URLSearchParams(search)
+  return {
+    workspace: params.get('workspace') ?? '',
+    repository: params.get('repo'),
+  }
+}
+
+/**
  * Resolve initial workspace filter and selected repository in multi-workspace mode,
  * gracefully migrating legacy `?root=/abs/path&repo=name` bookmarks as well.
  */

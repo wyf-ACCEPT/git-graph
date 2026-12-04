@@ -26,7 +26,11 @@ import type { RepositorySummary, WorkspaceSummary } from '../../shared/git.schem
 // runtime serves nothing (the lookup fails) rather than a guessed subset.
 
 /** A listed repository: its public summary plus where it is on disk. */
-export type ServedRepository = RepositorySummary & { absolutePath: string }
+export type ServedRepository = RepositorySummary & {
+  absolutePath: string
+  /** Canonical realpath when already resolved during workspace discovery. */
+  realPath?: string
+}
 
 export type ServedRepositoryListing = {
   /** The scanned root, or null when the set is an explicit list or multi-workspace set. */
@@ -39,7 +43,13 @@ export type ServedRepositoryListing = {
 export type RepositorySet = {
   /** One line for the startup banner and `/api/status`: what is being served. */
   description: string
-  list(options?: { sortByActivity?: boolean }): Promise<ServedRepositoryListing>
+  list(options?: { sortByActivity?: boolean; forceRefresh?: boolean }): Promise<ServedRepositoryListing>
+  /** Fast O(1) lookup with cache-miss / deleted-path revalidation when backed by an in-memory cache. */
+  resolveById?(repositoryIdentifier: string): Promise<ServedRepository | undefined>
+  /** Force an immediate re-scan when backed by an in-memory cache. */
+  refresh?(): Promise<ServedRepositoryListing>
+  /** Stop background refresh timers (used in tests and clean shutdown). */
+  dispose?(): void
 }
 
 // A `.git` entry marks a repository — a directory for normal clones, a file
